@@ -13,6 +13,7 @@
 //
 
 #import "SpliceKit.h"
+#import "SpliceKitMenuResolver.h"
 #import "SpliceKitLogPanel.h"
 #import "SpliceKitTranscriptPanel.h"
 #import "SpliceKitCaptionPanel.h"
@@ -14292,35 +14293,10 @@ NSDictionary *SpliceKit_handleMenuExecute(NSDictionary *params) {
 
             for (NSUInteger i = 0; i < menuPath.count; i++) {
                 NSString *title = menuPath[i];
-                NSMenuItem *item = nil;
-
-                // Search for matching menu item (case-insensitive, trimmed)
-                for (NSInteger j = 0; j < [currentMenu numberOfItems]; j++) {
-                    NSMenuItem *candidate = [currentMenu itemAtIndex:j];
-                    NSString *candidateTitle = [candidate title];
-                    // Match exact or without trailing ellipsis/dots
-                    if ([candidateTitle caseInsensitiveCompare:title] == NSOrderedSame ||
-                        [[candidateTitle stringByReplacingOccurrencesOfString:@"…" withString:@""]
-                            caseInsensitiveCompare:
-                            [title stringByReplacingOccurrencesOfString:@"..." withString:@""]] == NSOrderedSame ||
-                        [[candidateTitle stringByReplacingOccurrencesOfString:@"…" withString:@""]
-                            caseInsensitiveCompare:title] == NSOrderedSame) {
-                        item = candidate;
-                        break;
-                    }
-                }
-
+                NSString *error = nil;
+                NSMenuItem *item = SKMenuItem(currentMenu, title, &error);
                 if (!item) {
-                    // Build list of available items for error message
-                    NSMutableArray *available = [NSMutableArray array];
-                    for (NSInteger j = 0; j < [currentMenu numberOfItems]; j++) {
-                        NSMenuItem *candidate = [currentMenu itemAtIndex:j];
-                        if (![candidate isSeparatorItem]) {
-                            [available addObject:[candidate title]];
-                        }
-                    }
-                    result = @{@"error": [NSString stringWithFormat:@"Menu item '%@' not found. Available: %@",
-                                title, [available componentsJoinedByString:@", "]]};
+                    result = @{@"error": error};
                     return;
                 }
 
@@ -14372,7 +14348,7 @@ NSDictionary *SpliceKit_handleMenuExecute(NSDictionary *params) {
                         }
                     }
                 }
-                BOOL likelyModal = [itemTitle hasSuffix:@"…"] || [itemTitle hasSuffix:@"..."];
+                BOOL likelyModal = SKMenuTitle(itemTitle).length < itemTitle.length;
                 result = @{
                     @"dry_run": @YES,
                     @"menuItem": itemTitle ?: @"",
@@ -14469,15 +14445,13 @@ static NSDictionary *SpliceKit_handleMenuList(NSDictionary *params) {
             };
 
             if (menuName) {
-                // Find specific top-level menu
-                for (NSInteger i = 0; i < [mainMenu numberOfItems]; i++) {
-                    NSMenuItem *item = [mainMenu itemAtIndex:i];
-                    if ([[item title] caseInsensitiveCompare:menuName] == NSOrderedSame && [item hasSubmenu]) {
-                        result = @{@"menu": menuName, @"items": buildMenu([item submenu], depth.intValue)};
-                        return;
-                    }
+                NSString *error = nil;
+                NSMenuItem *item = SKMenuItem(mainMenu, menuName, &error);
+                if (item.submenu) {
+                    result = @{@"menu": menuName, @"items": buildMenu(item.submenu, depth.intValue)};
+                } else {
+                    result = @{@"error": error ?: @"Menu has no submenu"};
                 }
-                result = @{@"error": [NSString stringWithFormat:@"Menu '%@' not found", menuName]};
             } else {
                 // List all top-level menus
                 result = @{@"menus": buildMenu(mainMenu, depth.intValue)};
@@ -20036,7 +20010,8 @@ static void SpliceKit_collectUIElements(NSView *view, NSMutableArray *buttons,
     for (NSView *subview in subviews) {
         if (!subview) continue;
         @try {
-        if ([subview isKindOfClass:[NSButton class]]) {
+        // NSPopUpButton is also an NSButton. Report it in popups, matching popupIndex.
+        if ([subview isKindOfClass:[NSButton class]] && ![subview isKindOfClass:[NSPopUpButton class]]) {
             NSButton *btn = (NSButton *)subview;
             NSString *title = [btn title] ?: @"";
             NSInteger bezelStyle = [btn bezelStyle];
@@ -20499,6 +20474,15 @@ static NSDictionary *SpliceKit_handleDialogCheckbox(NSDictionary *params) {
     return result ?: @{@"error": @"Checkbox toggle failed"};
 }
 
+// Use the same depth-first order and depth limit as dialog.detect.
+static void SpliceKit_collectPopups(NSView *view, NSMutableArray<NSPopUpButton *> *popups, int depth) {
+    if (depth > 15) return;
+    for (NSView *child in SpliceKit_safeSubviews(view)) {
+        if ([child isKindOfClass:NSPopUpButton.class]) [popups addObject:(NSPopUpButton *)child];
+        SpliceKit_collectPopups(child, popups, depth + 1);
+    }
+}
+
 static NSDictionary *SpliceKit_handleDialogPopup(NSDictionary *params) {
     NSString *selection = params[@"select"]; // item title to select
     NSNumber *popupIndex = params[@"popupIndex"] ?: @(0); // which popup (if multiple)
@@ -20517,40 +20501,26 @@ static NSDictionary *SpliceKit_handleDialogPopup(NSDictionary *params) {
             if (!dialogWindow) { result = @{@"error": @"No dialog found"}; return; }
 
             NSMutableArray *popups = [NSMutableArray array];
-            __block void (^findPopups)(NSView *);
-            __weak void (^weakPU)(NSView *);
-            weakPU = findPopups = ^(NSView *view) {
-                if (!view) return;
-                NSArray *subs = SpliceKit_safeSubviews(view);
-                if (!subs) return;
-                for (NSView *subview in subs) {
-                    if (!subview) continue;
-                    if ([subview isKindOfClass:[NSPopUpButton class]]) {
-                        [popups addObject:subview];
-                    }
-                    weakPU(subview);
-                }
-            };
-            findPopups([dialogWindow contentView]);
+            SpliceKit_collectPopups(dialogWindow.contentView, popups, 0);
 
             NSInteger idx = [popupIndex integerValue];
             if (idx >= 0 && idx < (NSInteger)popups.count) {
                 NSPopUpButton *popup = popups[idx];
-                [popup selectItemWithTitle:selection];
-                if ([popup selectedItem]) {
-                    // Trigger the action
-                    if ([popup action]) {
-                        ((void (*)(id, SEL, id))objc_msgSend)([popup target], [popup action], popup);
-                    }
-                    result = @{@"status": @"ok", @"selected": selection, @"popupIndex": @(idx)};
-                } else {
-                    NSMutableArray *available = [NSMutableArray array];
-                    for (NSMenuItem *item in [popup itemArray]) {
-                        if (![item isSeparatorItem]) [available addObject:[item title]];
-                    }
-                    result = @{@"error": [NSString stringWithFormat:@"Item '%@' not found. Available: %@",
-                                selection, [available componentsJoinedByString:@", "]]};
+                NSString *error = nil;
+                NSMenuItem *item = SKMenuItem(popup.menu, selection, &error);
+                if (!item || !item.enabled || !popup.enabled) {
+                    result = @{@"error": error ?: @"Popup item is disabled"};
+                    return;
                 }
+                NSMenuItem *previous = popup.selectedItem;
+                [popup selectItem:item];
+                if (popup.selectedItem != item) {
+                    [popup selectItem:previous];
+                    result = @{@"error": @"Popup selection failed"};
+                    return;
+                }
+                if (popup.action) [popup sendAction:popup.action to:popup.target];
+                result = @{@"status": @"ok", @"selected": item.title, @"popupIndex": @(idx)};
             } else {
                 result = @{@"error": [NSString stringWithFormat:@"Popup index %ld not found (have %lu)",
                             (long)idx, (unsigned long)popups.count]};
